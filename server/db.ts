@@ -35,11 +35,44 @@ export interface DialWiseStore {
   auditLogs: Array<{ id: string; timestamp: string; action: string; userId?: string; details: string }>;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
 const STORE_FILE = path.join(DATA_DIR, 'dialwise-store.json');
 
 function hashPassword(password: string, salt: string): string {
   return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+const DEFAULT_DEMO_PASSWORDS: Record<string, string> = {
+  'user-admin-1': 'DialWise2025!',
+  'user-sdr-2': 'SdrTeam2025!',
+};
+
+/**
+ * In production the seeded demo passwords must not stay usable. When
+ * ADMIN_PASSWORD is set, the admin's password is replaced by it (and its
+ * email by ADMIN_EMAIL, if set), and the demo SDR account gets a random
+ * password, but only while each account still has its published default.
+ * Returns true when anything changed.
+ */
+function secureDefaultAccounts(users: DBUser[]): boolean {
+  const adminPassword = process.env.ADMIN_PASSWORD;
+  if (!adminPassword) return false;
+  let changed = false;
+  for (const user of users) {
+    const demo = DEFAULT_DEMO_PASSWORDS[user.id];
+    if (!demo || hashPassword(demo, user.salt) !== user.passwordHash) continue;
+    const salt = crypto.randomBytes(16).toString('hex');
+    if (user.id === 'user-admin-1') {
+      user.passwordHash = hashPassword(adminPassword, salt);
+      if (process.env.ADMIN_EMAIL) user.email = process.env.ADMIN_EMAIL;
+    } else {
+      user.passwordHash = hashPassword(crypto.randomBytes(24).toString('hex'), salt);
+    }
+    user.salt = salt;
+    changed = true;
+    console.log(`[DB] Replaced the default demo password for ${user.id}.`);
+  }
+  return changed;
 }
 
 function getInitialStore(): DialWiseStore {
@@ -750,12 +783,14 @@ class Database {
         const defaults = getInitialStore();
         if (!parsed.smsThreads) parsed.smsThreads = defaults.smsThreads;
         if (!parsed.smsMessages) parsed.smsMessages = defaults.smsMessages;
+        if (secureDefaultAccounts(parsed.users || [])) this.saveStore(parsed);
         return parsed;
       }
     } catch (err) {
       console.error('[DB] Failed to read store file, reinitializing default:', err);
     }
     const initial = getInitialStore();
+    secureDefaultAccounts(initial.users);
     this.saveStore(initial);
     return initial;
   }
